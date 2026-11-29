@@ -1,4 +1,6 @@
-"""CHANGES 2026-11-28: one block per day now keys off the first reel posted TODAY. The old rule looked at the date each block first started,
+"""CHANGES 2026-11-29: if Instagram can't fetch a reel from its URL (error 2207052, 025 failed at 13:00 on 29 Nov) it retries once after 60 s,
+then uploads the file directly without trending music, so a reel is never stuck.
+CHANGES 2026-11-28: one block per day now keys off the first reel posted TODAY. The old rule looked at the date each block first started,
 so block 4 (whose first reels were test posts on 27 Nov) let block 5 start early on 28 Nov.
 CHANGES 2026-11-27 (c): music filter now also skips tracks with swear words in the title (first working test picked one).
 CHANGES 2026-11-27 (b): reels with music now sent by public video_url instead of resumable upload (music was still ignored).
@@ -125,21 +127,28 @@ def post_one(mp4):
             if track: p['audio_configuration'] = json.dumps({'audio_id': track['audio_id'], 'audio_volume': 100, 'video_volume': 1})
         except Exception as e: print('Trending audio unavailable, using the video\'s own music:', str(e)[:300]); track = None
     if track and QUEUE_BASE: p.pop('upload_type', None); p['video_url'] = QUEUE_BASE + urllib.parse.quote(mp4)
-    try: c = req('POST', f'{G}/{IGID}/media', p)
-    except RuntimeError as e:
-        if 'audio_configuration' not in p: raise
-        print('Instagram refused the trending track, posting with the video\'s own music:', str(e)[:300]); p.pop('audio_configuration'); track = None
-        c = req('POST', f'{G}/{IGID}/media', p)
-    cid = c['id']; uri = c.get('uri') or f'https://rupload.facebook.com/ig-api-upload/{VER}/{cid}'
-    if 'video_url' not in p:
-      with open(path, 'rb') as f:
-        req('POST', uri, data=f.read(), headers={'Authorization': f'OAuth {TOKEN}', 'offset': '0', 'file_size': str(size), 'Content-Type': 'application/octet-stream'})
-    for _ in range(60):                                             # wait up to ~10 min for processing
-        st = req('GET', f'{G}/{cid}', {'fields': 'status_code,status'})
-        if st.get('status_code') == 'FINISHED': break
-        if st.get('status_code') in ('ERROR', 'EXPIRED'): raise RuntimeError(f'Processing failed for {mp4}: {st}')
-        time.sleep(10)
-    else: raise RuntimeError(f'Timed out waiting for {mp4}')
+    def attempt(p):
+        try: c = req('POST', f'{G}/{IGID}/media', p)
+        except RuntimeError as e:
+            if 'audio_configuration' not in p: raise
+            print('Instagram refused the trending track, posting with the video\'s own music:', str(e)[:300]); p.pop('audio_configuration'); c = req('POST', f'{G}/{IGID}/media', p)
+        cid = c['id']; uri = c.get('uri') or f'https://rupload.facebook.com/ig-api-upload/{VER}/{cid}'
+        if 'video_url' not in p:
+          with open(path, 'rb') as f:
+            req('POST', uri, data=f.read(), headers={'Authorization': f'OAuth {TOKEN}', 'offset': '0', 'file_size': str(size), 'Content-Type': 'application/octet-stream'})
+        for _ in range(60):                                         # wait up to ~10 min for processing
+            st = req('GET', f'{G}/{cid}', {'fields': 'status_code,status'})
+            if st.get('status_code') == 'FINISHED': return cid
+            if st.get('status_code') in ('ERROR', 'EXPIRED'): raise RuntimeError(f'Processing failed for {mp4}: {st}')
+            time.sleep(10)
+        raise RuntimeError(f'Timed out waiting for {mp4}')
+    for k in range(3):                                              # Instagram sometimes fails to fetch the video URL (error 2207052): retry, then upload directly
+        try: cid = attempt(p); break
+        except RuntimeError as e:
+            if 'video_url' not in p or k == 2: raise
+            if k == 0: print('Instagram could not fetch the video, retrying in 60 s:', str(e)[:200]); time.sleep(60); continue
+            print('Second fetch failed too - uploading the file directly (no trending music this time).'); p.pop('video_url'); p.pop('audio_configuration', None); p['upload_type'] = 'resumable'; track = None
+    if 'audio_configuration' not in p: track = None
     pub = req('POST', f'{G}/{IGID}/media_publish', {'creation_id': cid}); mid = pub['id']
     link = req('GET', f'{G}/{mid}', {'fields': 'permalink'}).get('permalink', '')
     row = [datetime.datetime.now(PERTH).strftime('%Y-%m-%d %H:%M'), mp4, link, 'posted'] + ([track['audio_id'], f"{track.get('title', '')} - {track.get('display_artist', '')}"] if track else [])
